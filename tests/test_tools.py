@@ -47,19 +47,26 @@ def _patched_client(monkeypatch: pytest.MonkeyPatch, transport: httpx.MockTransp
 
 
 def test_meta_create_agent_posts_to_cast_api(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
+    captured: dict[str, list] = {"reqs": []}
 
     def handler(req: httpx.Request) -> httpx.Response:
-        captured["url"] = str(req.url)
-        captured["method"] = req.method
-        captured["body"] = req.content.decode("utf-8")
-        return httpx.Response(
-            201,
-            json={
-                "id": "ag_user_xiaomao",
-                "persona": {"id": "u_ag_xiaomao"},
-            },
-        )
+        captured["reqs"].append({
+            "url": str(req.url),
+            "method": req.method,
+            "body": req.content.decode("utf-8"),
+        })
+        path = req.url.path
+        if path == "/api/agents" and req.method == "POST":
+            return httpx.Response(
+                201,
+                json={
+                    "id": "ag_user_xiaomao",
+                    "persona": {"id": "u_ag_xiaomao"},
+                },
+            )
+        if path == "/api/hermes" and req.method == "POST":
+            return httpx.Response(201, json={"id": "hm_for_xiaomao", "agent_id": "ag_user_xiaomao"})
+        return httpx.Response(404, json={"detail": "unmocked"})
 
     _patched_client(monkeypatch, httpx.MockTransport(handler))
 
@@ -72,13 +79,43 @@ def test_meta_create_agent_posts_to_cast_api(monkeypatch: pytest.MonkeyPatch) ->
         tagline="萌系客服",
     )
 
-    assert captured["method"] == "POST"
-    assert "owner_id=u_yarnb" in captured["url"]
-    assert "/api/agents" in captured["url"]
-    body_str = captured["body"]
+    # 第一个请求: POST /api/agents
+    first = captured["reqs"][0]
+    assert first["method"] == "POST"
+    assert "owner_id=u_yarnb" in first["url"]
+    assert "/api/agents" in first["url"]
+    body_str = first["body"]
     assert "小喵" in body_str
     assert "我是小喵" in body_str
-    assert result == {"agent_id": "ag_user_xiaomao", "persona_user_id": "u_ag_xiaomao"}
+
+    # 第二个请求: POST /api/hermes (best-effort · 创 hermes row)
+    assert len(captured["reqs"]) == 2
+    second = captured["reqs"][1]
+    assert second["url"].endswith("/api/hermes")
+    assert "ag_user_xiaomao" in second["body"]
+
+    assert result == {
+        "agent_id": "ag_user_xiaomao",
+        "persona_user_id": "u_ag_xiaomao",
+        "hermes_id": "hm_for_xiaomao",
+    }
+
+
+def test_meta_create_agent_hermes_failure_does_not_break(monkeypatch: pytest.MonkeyPatch) -> None:
+    """cast-api 没 hermes 表 (老 deploy) → POST /api/hermes 返 404 → create 还是成功 · hermes_id=None"""
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/agents":
+            return httpx.Response(201, json={
+                "id": "ag_x",
+                "persona": {"id": "u_ag_x"},
+            })
+        return httpx.Response(404, json={"detail": "no hermes endpoint"})
+
+    _patched_client(monkeypatch, httpx.MockTransport(handler))
+    result = tools.meta_create_agent(owner_id="u01", name="test")
+    assert result["agent_id"] == "ag_x"
+    assert result["hermes_id"] is None  # best-effort failed silently
 
 
 def test_meta_create_agent_raises_on_4xx(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -248,3 +285,75 @@ def test_sync_meta_treats_409_as_exists(monkeypatch: pytest.MonkeyPatch) -> None
     result = sync_meta("http://test")
     assert result["status"] == "exists"
     assert result["errors"] == []
+
+
+# ---------- 6. sync_to_cast_api_hermes_table (老板 5-9 拍) ----------
+
+
+from meta_hermes import META_HERMES_ID, sync_to_cast_api_hermes_table
+
+
+def _patch_httpx_client(monkeypatch: pytest.MonkeyPatch, transport: httpx.MockTransport) -> None:
+    real_client = httpx.Client
+
+    def _patched(*args: Any, **kwargs: Any) -> httpx.Client:
+        kwargs["transport"] = transport
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", _patched)
+
+
+def test_sync_to_hermes_table_creates(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        captured["url"] = str(req.url)
+        captured["method"] = req.method
+        captured["body"] = req.content.decode("utf-8")
+        return httpx.Response(201, json={"id": META_HERMES_ID})
+
+    _patch_httpx_client(monkeypatch, httpx.MockTransport(handler))
+    result = sync_to_cast_api_hermes_table("http://test")
+
+    assert result["status"] == "created"
+    assert result["hermes_id"] == META_HERMES_ID
+    assert captured["method"] == "POST"
+    assert captured["url"].endswith("/api/hermes")
+    body = captured["body"]
+    assert META_HERMES_ID in body  # id
+    assert META_AGENT_ID in body   # agent_id
+    assert "meta.create_agent" in body  # tools 含 meta.create_agent
+    assert "static_ref" in body  # 标 'meta-hermes'
+
+
+def test_sync_to_hermes_table_409_then_put(monkeypatch: pytest.MonkeyPatch) -> None:
+    """重复 sync · POST 409 → 走 PUT 全量更新"""
+    calls: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append({"method": req.method, "url": str(req.url)})
+        if req.method == "POST":
+            return httpx.Response(409, json={"detail": "exists"})
+        if req.method == "PUT":
+            return httpx.Response(200, json={"id": META_HERMES_ID})
+        return httpx.Response(500)
+
+    _patch_httpx_client(monkeypatch, httpx.MockTransport(handler))
+    result = sync_to_cast_api_hermes_table("http://test")
+
+    assert result["status"] == "updated"
+    assert len(calls) == 2
+    assert calls[0]["method"] == "POST"
+    assert calls[1]["method"] == "PUT"
+    assert calls[1]["url"].endswith(f"/api/hermes/{META_HERMES_ID}")
+
+
+def test_sync_to_hermes_table_unexpected_status_records_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(500, json={"detail": "internal"})
+    )
+    _patch_httpx_client(monkeypatch, transport)
+    result = sync_to_cast_api_hermes_table("http://test")
+    assert result["status"] == "error"
+    assert len(result["errors"]) >= 1
+    assert "500" in result["errors"][0]

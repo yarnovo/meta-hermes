@@ -130,10 +130,106 @@ def sync_meta(
     return result
 
 
+META_HERMES_ID = "meta-hermes"  # hermes table 里 static_ref + id 都用这个 (确定性)
+
+
+def sync_to_cast_api_hermes_table(
+    api_base_url: str,
+    *,
+    yaml_path: Path | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """把 meta.yaml 同步到 cast-api `hermes` 表 (老板 5-9 拍 · akong-hermes 抽象)。
+
+    跟 sync_meta (写 agents 表) 互补:
+      - sync_meta            → agents 表 + agent_id='ag_builtin_meta-xiaozao'
+      - sync_to_hermes_table → hermes 表 + id='meta-hermes' + static_ref='meta-hermes' + agent_id 关联
+
+    步骤:
+      1. 读 meta.yaml
+      2. POST /api/hermes (id='meta-hermes' · agent_id=META_AGENT_ID · static_ref='meta-hermes')
+         201 → 新建 · 409 已存在 → PUT /api/hermes/meta-hermes 全量更新
+      3. skills/tools 引用 (static) 自动 upsert minimal skill/tool row + agent_skills/agent_akong_tools 关联
+
+    Returns:
+      {"hermes_id": "meta-hermes", "status": "created" | "updated" | "exists" | "error", "errors": [...]}
+    """
+    result: dict[str, Any] = {"hermes_id": META_HERMES_ID, "status": "unknown", "errors": []}
+
+    try:
+        data = load_meta_yaml(yaml_path)
+    except Exception as e:  # noqa: BLE001
+        result["status"] = "error"
+        result["errors"].append(f"load yaml failed: {type(e).__name__}: {e}")
+        return result
+
+    body = {
+        "id": META_HERMES_ID,
+        "agent_id": META_AGENT_ID,
+        "name": data.get("name") or "阿空小造",
+        "soul": data.get("soul") or "",
+        "playbook": data.get("playbook") or "",
+        "style": data.get("style") or "",
+        "static_ref": META_HERMES_ID,
+        "owner_user_id": None,  # builtin · 系统的
+        "extra": {
+            "rules": data.get("rules") or {},
+            "metadata": data.get("metadata") or {},
+            "role": data.get("role") or "normal",
+        },
+        "skills": [
+            {"kind": "static", "static_ref": str(s)}
+            for s in (data.get("skills") or [])
+            if isinstance(s, str)
+        ],
+        "tools": [
+            {"kind": "static", "static_ref": str(t)}
+            for t in (data.get("tools") or [])
+            if isinstance(t, str)
+        ],
+    }
+
+    try:
+        with httpx.Client(base_url=api_base_url, timeout=timeout, trust_env=False) as c:
+            r = c.post("/api/hermes", json=body)
+            if r.status_code == 201:
+                result["status"] = "created"
+            elif r.status_code == 409:
+                # 已存在 · 走 PUT 全量更新 (skills/tools 都重新关联)
+                upd = c.put(f"/api/hermes/{META_HERMES_ID}", json={
+                    "name": body["name"],
+                    "soul": body["soul"],
+                    "playbook": body["playbook"],
+                    "style": body["style"],
+                    "extra": body["extra"],
+                    "skills": body["skills"],
+                    "tools": body["tools"],
+                })
+                if upd.status_code == 200:
+                    result["status"] = "updated"
+                else:
+                    result["status"] = "error"
+                    result["errors"].append(
+                        f"PUT /api/hermes/{META_HERMES_ID} → {upd.status_code} {upd.text[:200]}"
+                    )
+            else:
+                result["status"] = "error"
+                result["errors"].append(
+                    f"POST /api/hermes → {r.status_code} {r.text[:200]}"
+                )
+    except Exception as e:  # noqa: BLE001
+        result["status"] = "error"
+        result["errors"].append(f"http call failed: {type(e).__name__}: {e}")
+
+    return result
+
+
 __all__ = [
     "META_AGENT_ID",
+    "META_HERMES_ID",
     "DEFAULT_META_OWNER_ID",
     "sync_meta",
+    "sync_to_cast_api_hermes_table",
     "load_meta_yaml",
     "tools",
 ]
