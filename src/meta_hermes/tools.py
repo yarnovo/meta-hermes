@@ -72,10 +72,31 @@ def meta_create_agent(
         r = c.post(f"/api/agents?owner_id={owner_id}", json=body)
         r.raise_for_status()
         data = r.json()
+        agent_id = data.get("id")
+        persona_user_id = (data.get("persona") or {}).get("id")
+
+        # 老板 5-9 拍: 同时建 dynamic hermes row (跟 agents 1:1) · best-effort
+        # 失败不阻断创建 (cast-api 老 deploy 没 hermes 表 → fallback)
+        hermes_id: str | None = None
+        try:
+            hr = c.post("/api/hermes", json={
+                "agent_id": agent_id,
+                "name": name,
+                "soul": soul or "",
+                "playbook": playbook or "",
+                "style": style or "",
+                "owner_user_id": owner_id,
+                "static_ref": None,
+            })
+            if hr.status_code in (200, 201):
+                hermes_id = hr.json().get("id")
+        except Exception:  # noqa: BLE001
+            pass
 
     return {
-        "agent_id": data.get("id"),
-        "persona_user_id": (data.get("persona") or {}).get("id"),
+        "agent_id": agent_id,
+        "persona_user_id": persona_user_id,
+        "hermes_id": hermes_id,
     }
 
 
